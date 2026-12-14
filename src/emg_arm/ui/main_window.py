@@ -19,6 +19,7 @@ from ..arm.driver import ArmSafetyError, SafeArm, SimulatedBackend, XArmBackend
 from ..arm.motion import MotionStreamer
 from ..arm.teleop import GestureFilter, Teleop
 from ..app_log import record
+from ..armband.calibration import RestGate
 from ..armband.link import LinkState
 from ..config_bundle import effective_config, export_bundle, import_bundle
 from ..control.commands import CommandGenerator
@@ -98,6 +99,7 @@ class MainWindow(QMainWindow):
         self.sample_count = 0
         self.data_buffer = None
         self.baseline = None
+        self.rest_gate = None          # RestGate once the wearer has calibrated on the Armband page
         self.last_batch_t = 0.0
         self._last_window_arrived = None
         self.pipeline = PipelineLog(self.config["filter"]["vote_window"],
@@ -304,6 +306,8 @@ class MainWindow(QMainWindow):
         p = self.pages
         p["model"].model_requested.connect(self.load_model_path)
         p["armband"].link_changed.connect(lambda _s: self.refresh_status())
+        p["armband"].calibrating_changed.connect(self.on_calibrating)
+        p["armband"].calibration_changed.connect(self.on_calibration)
         p["arm"].connect_toggled.connect(self.toggle_arm)
         p["arm"].home_requested.connect(self.go_home)
         p["arm"].gripper_requested.connect(self.manual_gripper)
@@ -475,6 +479,17 @@ class MainWindow(QMainWindow):
             self.pages["control"].note_label.setText("Armband link lost - gestures are ignored until it recovers")
         self.refresh_status()
 
+    def on_calibrating(self, running: bool):
+        if running:
+            self.disarm("Disarmed for armband calibration")      # the wearer is about to squeeze on purpose
+        self.gesture_filter.reset()
+        self.pipeline.forget_votes()
+
+    def on_calibration(self, calibration):
+        self.rest_gate = RestGate(calibration) if calibration else None
+        self.gesture_filter.reset()
+        self.pipeline.forget_votes()
+
     def on_batch(self, batch, arrived=None):
         arrived = time.perf_counter() if arrived is None else arrived
         if self.data_buffer is None:
@@ -484,6 +499,8 @@ class MainWindow(QMainWindow):
             return
         if self.pages["monitor"].isVisible():
             self.pages["monitor"].scope.push(batch)
+        if self.rest_gate:
+            self.rest_gate.push(batch)
         if batch.shape[1] < self.num_channels:
             batch = np.pad(batch, ((0, 0), (0, self.num_channels - batch.shape[1])))
         batch = batch[:, :self.num_channels]
@@ -500,7 +517,12 @@ class MainWindow(QMainWindow):
             self.sample_count = 0
             previous, self._last_window_arrived = self._last_window_arrived, arrived
             since = arrived - previous if previous is not None and arrived - previous < 1.0 else None
-            self.inference.submit_window(self.data_buffer.copy(), arrived, since)
+            if self.pages["armband"].calibrating:
+                return                                           # instructed movements are not commands
+            if self.rest_gate and self.rest_gate.is_resting(use_imu=self.num_channels > 8):
+                self.on_prediction("rest (calibration)", 1.0)
+            else:
+                self.inference.submit_window(self.data_buffer.copy(), arrived, since)
 
     def on_prediction(self, label_text, confidence, timing: Timing = None):
         now = time.monotonic()

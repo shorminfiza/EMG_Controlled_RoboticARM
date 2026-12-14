@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (QFileDialog, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                              QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
-from ...armband import control, netinfo, serial_setup
+from ...app_log import record
+from ...armband import calibration, control, netinfo, serial_setup
 from ...armband.link import LinkState, LinkStats
 from ...armband.protocol import CONTROL_PORT, DeviceInfo, ProtocolError, check_key, read_key_from_secrets_h
 from ...paths import FIRMWARE_DIR
@@ -24,6 +26,17 @@ STATE_TONE = {LinkState.IDLE: "none", LinkState.CONNECTING: "accent", LinkState.
 
 class ArmbandPage(QWidget):
     link_changed = pyqtSignal(str)            # LinkState value (for the sidebar and the bottom bar)
+    calibrating_changed = pyqtSignal(bool)    # a calibration recording started / ended
+    calibration_changed = pyqtSignal(object)  # calibration.Calibration, or None when there is none
+
+    # (phase, seconds, instruction); only the phases named "rest" and "squeeze" are recorded
+    CALIBRATION_STEPS = (
+        ("ready_rest", 3, "Get ready: rest your forearm on the table with your hand loose."),
+        ("rest", 5, "Relax. Keep your hand and arm completely still."),
+        ("ready_squeeze", 3, "Get ready to make a firm fist."),
+        ("squeeze", 4, "Squeeze! Hold a firm fist."),
+    )
+    SETTLE_SECONDS = 0.5                      # ignored at the start of a recording (reaction time)
 
     def __init__(self, bridge: ArmbandBridge, settings, parent=None):
         super().__init__(parent)
@@ -33,6 +46,14 @@ class ArmbandPage(QWidget):
         self._found = {}
         self._scan_task = None
         self._scan_retries = 0
+        self.calibration = None
+        self._cal_step = None                 # index into CALIBRATION_STEPS while calibrating
+        self._cal_left = 0
+        self._cal_skip = 0
+        self._cal_data = {}
+        self._cal_timer = QTimer(self)
+        self._cal_timer.setInterval(1000)
+        self._cal_timer.timeout.connect(self._calibration_tick)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -56,6 +77,7 @@ class ArmbandPage(QWidget):
             root.addWidget(page)
 
         root.addWidget(self._build_connect())
+        root.addWidget(self._build_calibration())
         self.signal_card = self._build_health()
         self.signal_btn = button("Show live signal", "ghost")
         self.signal_btn.setCheckable(True)
@@ -70,6 +92,7 @@ class ArmbandPage(QWidget):
         bridge.state.connect(self.on_state)
         bridge.stats.connect(self.on_stats)
         bridge.frames.connect(self.scope.push)
+        bridge.frames.connect(self._calibration_frames)
         bridge.closed.connect(self._update_buttons)
         self._update_key_status()
         self._restore_last_device()
@@ -174,6 +197,24 @@ class ArmbandPage(QWidget):
         c.add(row)
         return c
 
+    def _build_calibration(self) -> Card:
+        c = Card("Calibrate for the wearer", "About 15 seconds: relax, then make a fist. Do it after connecting, and "
+                 "again if the armband is moved or someone else puts it on.", step=5)
+        self.calibration_card = c
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.calibrate_btn = button("Calibrate", "primary", slot=self.toggle_calibration)
+        self.calibrate_btn.setMinimumSize(170, 40)
+        self.calibrate_btn.setEnabled(False)
+        row.addWidget(self.calibrate_btn)
+        self.cal_banner = Banner("Connect the armband first.", "none")
+        row.addWidget(self.cal_banner, 1)
+        self.cal_clear_btn = button("Clear", "ghost", "Stop using the calibration", slot=self.clear_calibration)
+        self.cal_clear_btn.setVisible(False)
+        row.addWidget(self.cal_clear_btn)
+        c.add(row)
+        return c
+
     def _build_health(self) -> Card:
         c = Card("Live signal", "Eight EMG channels. At rest each line should be calm; squeeze your hand and the "
                  "matching channels should swell.")
@@ -216,6 +257,7 @@ class ArmbandPage(QWidget):
     def hideEvent(self, e):
         super().hideEvent(e)
         self.scope.stop()
+        self.cancel_calibration("Calibration cancelled: stay on this page until it finishes.")
 
     def restyle(self):
         self.scope.restyle()
@@ -225,6 +267,7 @@ class ArmbandPage(QWidget):
         for name, page in self.mode_pages.items():
             page.setVisible(name == key)
         self.connect_card.set_step(4 if key == "wifi" else 2)       # USB needs only one step before connecting
+        self.calibration_card.set_step(5 if key == "wifi" else 3)
         self.settings.set("connection", key)
         self._update_buttons()
 
@@ -403,6 +446,92 @@ class ArmbandPage(QWidget):
         ip = "" if self.mode.current() != "wifi" else self._target_ip()
         DoctorDialog(self, ip, self.key_edit.text().strip()).exec_()
 
+    # ================================================================ calibration
+    @property
+    def calibrating(self) -> bool:
+        return self._cal_step is not None
+
+    def toggle_calibration(self):
+        if self.calibrating:
+            self.cancel_calibration("Calibration cancelled.")
+        elif self.state == LinkState.STREAMING:
+            self.clear_calibration()
+            self._cal_data = {"rest": [], "squeeze": []}
+            self.calibrate_btn.setText("Cancel")
+            self.calibrating_changed.emit(True)
+            self._calibration_step(0)
+            self._cal_timer.start()
+
+    def _calibration_step(self, index: int):
+        self._cal_step = index
+        phase, seconds, _text = self.CALIBRATION_STEPS[index]
+        self._cal_left = seconds
+        self._cal_skip = int(self.SETTLE_SECONDS * 500) if phase in self._cal_data else 0
+        self._show_calibration_step()
+
+    def _show_calibration_step(self):
+        phase, _seconds, text = self.CALIBRATION_STEPS[self._cal_step]
+        self.cal_banner.set(f"{text}   {self._cal_left} s", "accent" if phase in self._cal_data else "warn")
+
+    def _calibration_tick(self):
+        self._cal_left -= 1
+        if self._cal_left > 0:
+            self._show_calibration_step()
+        elif self._cal_step + 1 < len(self.CALIBRATION_STEPS):
+            self._calibration_step(self._cal_step + 1)
+        else:
+            self._finish_calibration()
+
+    def _calibration_frames(self, frames):
+        if not self.calibrating:
+            return
+        phase = self.CALIBRATION_STEPS[self._cal_step][0]
+        if phase in self._cal_data:
+            skipped = min(self._cal_skip, len(frames))
+            self._cal_skip -= skipped
+            self._cal_data[phase].append(np.array(frames[skipped:]))
+
+    def _end_calibration_run(self):
+        self._cal_timer.stop()
+        self._cal_step = None
+        self.calibrate_btn.setText("Calibrate")
+        self.calibrating_changed.emit(False)
+
+    def cancel_calibration(self, message: str):
+        if self.calibrating:
+            self._end_calibration_run()
+            self.cal_banner.set(message, "warn")
+
+    def _finish_calibration(self):
+        data = {k: np.concatenate(v) if v else np.empty((0, 11)) for k, v in self._cal_data.items()}
+        self._end_calibration_run()
+        try:
+            result = calibration.analyze(data["rest"], data["squeeze"])
+        except calibration.CalibrationError as exc:
+            self.cal_banner.set(str(exc), "bad")
+            record("warning", "link", f"Calibration failed: {exc}")
+            return
+        self.calibration = result
+        weak = ", ".join(map(str, result.weak_channels))
+        self.cal_banner.set("Calibrated. A relaxed arm now counts as rest." +
+                            (f" Little response on channel(s) {weak}: check those electrodes if gestures are poor."
+                             if weak else " All 8 channels responded."), "warn" if weak else "good")
+        self.calibrate_btn.setText("Calibrate again")
+        self.cal_clear_btn.setVisible(True)
+        self.calibration_card.set_done(True)
+        record("info", "link", "Calibrated for the wearer" + (f" (weak channels: {weak})" if weak else ""))
+        self.calibration_changed.emit(result)
+
+    def clear_calibration(self):
+        if self.calibration is None:
+            return
+        self.calibration = None
+        self.calibrate_btn.setText("Calibrate")
+        self.cal_banner.set("Not calibrated.", "none")
+        self.cal_clear_btn.setVisible(False)
+        self.calibration_card.set_done(False)
+        self.calibration_changed.emit(None)
+
     # ================================================================ link feedback
     def on_state(self, state_value: str, message: str):
         state = LinkState(state_value)
@@ -418,6 +547,14 @@ class ArmbandPage(QWidget):
         if state != LinkState.STREAMING:
             self.stat_age.set("-")
         self.connect_card.set_done(state == LinkState.STREAMING)
+        if state != LinkState.STREAMING:
+            self.cancel_calibration("Calibration cancelled: the signal was interrupted.")
+        if state in (LinkState.IDLE, LinkState.FAILED):    # the next connection may be on another arm
+            self.clear_calibration()
+            self.cal_banner.set("Connect the armband first.", "none")
+        elif state == LinkState.STREAMING and self.calibration is None and not self.calibrating:
+            self.cal_banner.set("Ready to calibrate.", "accent")
+        self.calibrate_btn.setEnabled(state == LinkState.STREAMING)
         self._update_buttons()
         self.link_changed.emit(state.value)
 

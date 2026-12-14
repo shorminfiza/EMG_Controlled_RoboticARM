@@ -15,6 +15,7 @@ Pure Python (no Qt). Links report through callbacks from background threads; the
 | [`protocol.py`](protocol.py) | `BWIM` v2 (and v1) packet parsing, COBS + CRC-16 USB framing, `HELLO`/`INFO` parsing, HMAC-SHA256 signing, access-key checks |
 | [`control.py`](control.py) | `ControlClient` (one socket for `CHALLENGE` + signed command, retries with fresh challenges) and `discover()` (directed broadcast per adapter, unicast /24 sweep fallback) |
 | [`link.py`](link.py) | `WifiLink` and `UsbLink`: start/stop, keepalive, stall detection, automatic recovery, loss and rate statistics, `LinkState` |
+| [`calibration.py`](calibration.py) | per-wearer relax + squeeze check: which channels respond, and a rest gate so a relaxed arm is always "rest" (lasts until disconnect; the model's input is not rescaled) |
 | [`netinfo.py`](netinfo.py) | list real network interfaces with netmasks, same-subnet test, VPN detection, current Wi-Fi name |
 | [`serial_setup.py`](serial_setup.py) | list USB ports, probe the armband (`INFO`), send Wi-Fi credentials (`PROVISION`) |
 | [`diagnostics.py`](diagnostics.py) | the *Connection setup* checks: network, address, subnet, key, reachability, firewall hints |
